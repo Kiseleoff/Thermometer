@@ -92,6 +92,8 @@ struct Tests {
         print("Сохранение режимов и настроек - успешно")
         runPolicyTests()
         print("Профили, порог, задержка возврата и оба датчика - успешно")
+        try runCompatibilityTests()
+        print("Датчики Intel и M1-M5, Mac без вентилятора, один вентилятор и питание от сети - успешно")
         try testController()
         print("Совместная работа, потеря датчиков и сон - успешно")
         try runInstallerTests()

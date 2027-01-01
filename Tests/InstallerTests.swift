@@ -14,6 +14,16 @@ func runInstallerTests() throws {
     try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: temporary) }
     let script = try Installer.script(source: "/nonexistent/Термометр's 1.app/Contents/Helpers/ThermoControl", uid: getuid(), hash: ownHash)
+    precondition(script.contains(helperFingerprint))
+    for (arch, hash) in [("arm64", helperArmHash), ("x86_64", helperIntelHash)] {
+        let requirement = try IPC.requirement(hash, identifier: IPC.name)
+        precondition(script.contains("/usr/bin/codesign --verify --strict -a \(arch) -R '=\(requirement)'"))
+    }
+    #if arch(arm64)
+    precondition(helperCodeHash == helperArmHash)
+    #elseif arch(x86_64)
+    precondition(helperCodeHash == helperIntelHash)
+    #endif
     let checker = Process()
     checker.executableURL = URL(fileURLWithPath: "/bin/sh")
     checker.arguments = ["-n", "-c", script]

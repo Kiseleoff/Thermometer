@@ -12,7 +12,7 @@ func testController() throws {
                                 read: {
         SensorReading(cpu: 56, gpu: temp, fans: (0..<2).map {
             FanReading(index: $0, rpm: 5200, minimum: 1350, maximum: 5700, target: 5200, mode: 0)
-        }, fanCount: 2)
+        }, fanCount: 2, writableFans: true)
     }, now: { now }, thermal: { heat })
     for percent in [-1, 101] {
         do {

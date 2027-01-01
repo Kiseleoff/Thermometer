@@ -16,7 +16,7 @@ private final class ServiceFixture {
                                  read: {
             SensorReading(cpu: 84, gpu: 62, fans: (0...1).map {
                 FanReading(index: $0, rpm: 5300, minimum: 1350, maximum: 5800, target: 5300, mode: 0)
-            }, fanCount: 2)
+            }, fanCount: 2, writableFans: true)
         }, thermal: { .nominal })
         service = ThermoService(listener: listener, uid: uid, requirement: requirement,
                                 controller: control, timeout: timeout)

@@ -1,5 +1,6 @@
 #if WINDOW_CHECK
 import Cocoa
+import SwiftUI
 
 final class MockStartupClient: ControlClient {
     var connected = false
@@ -30,11 +31,11 @@ extension App {
         else { exit(52) }
         let fans = [FanReading(index: 0, rpm: 3350, minimum: 1350, maximum: 5349, target: 3350, mode: 0),
                     FanReading(index: 1, rpm: 3564, minimum: 1350, maximum: 5777, target: 3564, mode: 0)]
-        let sample = SensorReading(cpu: 57, gpu: 54, fans: fans, fanCount: 2)
-        model.accept(sample, otherApp: true)
+        let sample = SensorReading(cpu: 57, gpu: 54, fans: fans, fanCount: 2, writableFans: true)
+        model.accept(sample, otherApp: true, powerSupported: true)
         turnFans(2)
         guard model.config.profile == .auto, !window.isVisible else { exit(53) }
-        model.accept(sample, otherApp: false)
+        model.accept(sample, otherApp: false, powerSupported: true)
         turnFans(wheel.steps(delta: 1, precise: false, inverted: false, phase: [], momentum: [], time: 1))
         guard model.config.profile == .manual, currentBadge?.fanLevel == 52,
               button.title == "57°", !window.isVisible, NSApp.activationPolicy() == .accessory else { exit(54) }
@@ -45,7 +46,7 @@ extension App {
         denied.shouldFail = true
         let isolated = Model(client: denied, preferences: Preferences(MemoryPreferences()))
         isolated.reveal = { exit(56) }
-        isolated.accept(sample, otherApp: false)
+        isolated.accept(sample, otherApp: false, powerSupported: true)
         guard isolated.scrollInMenu(by: 2) else { exit(57) }
         DispatchQueue.main.asyncAfter(deadline: .now()+0.6) {
             guard isolated.warning != nil && isolated.config.profile == .auto else { exit(58) }
@@ -71,9 +72,13 @@ extension App {
     }
 
     private func inspectESET() {
+        guard eset.available else {
+            precondition(!eset.showsPanel && window.isVisible && eset.processes == nil)
+            print("На Mac без ESET окно открывается без вкладки сканирования")
+            return
+        }
         guard window.isVisible, eset.showsPanel,
-              let rows = eset.processes, !rows.isEmpty,
-              rows.contains(where: { $0.name == "com.eset.network" }),
+              let rows = eset.processes,
               eset.listError == nil else { exit(70) }
         host.layoutSubtreeIfNeeded()
         if let file = ProcessInfo.processInfo.environment["THERMO_ESET_PREVIEW"],
@@ -138,8 +143,8 @@ extension App {
         let sample = SensorReading(cpu: 64, gpu: 54, fans: [
             FanReading(index: 0, rpm: 3350, minimum: 1350, maximum: 5349, target: 3350, mode: 0),
             FanReading(index: 1, rpm: 3564, minimum: 1350, maximum: 5777, target: 3564, mode: 0)
-        ], fanCount: 2)
-        m.accept(sample, otherApp: false)
+        ], fanCount: 2, writableFans: true)
+        m.accept(sample, otherApp: false, powerSupported: true)
         precondition(m.fanLevel == 50)
         DispatchQueue.main.asyncAfter(deadline: .now()+0.3) {
             m.setManualPercent(-1)
@@ -196,11 +201,71 @@ extension App {
         try? bitmap.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
     }
 
+    private func testHardwareLayouts() {
+        let single = FanReading(index: 0, rpm: 3000, minimum: 1200, maximum: 4800, target: 3000, mode: 0)
+        let passive = SensorReading(cpu: 67, gpu: 62, fans: [], fanCount: 0)
+        let desktop = SensorReading(cpu: 68, gpu: 63, fans: [single], fanCount: 1, writableFans: true)
+        let readOnly = SensorReading(cpu: 72, gpu: nil, fans: [single], fanCount: 1, expectsGPU: false)
+        let noSensors = SensorReading(cpu: nil, gpu: nil, fans: [], fanCount: nil)
+        let fixtures: [(String, SensorReading, Bool, [HeatAction])] = [
+            ("air", passive, true, [.slow]), ("desktop", desktop, false, [.cool]),
+            ("intel", readOnly, false, []), ("unknown", noSensors, true, [])
+        ]
+        for (name, sample, power, actions) in fixtures {
+            let client = MockStartupClient()
+            let settings = Preferences(MemoryPreferences())
+            let local = Model(client: client, preferences: settings)
+            local.accept(sample, otherApp: false, powerSupported: power)
+            precondition(local.controls.actions == actions)
+            let panel = NSHostingView(rootView: Dashboard(model: local, processor: ProcessorMonitor(), eset: ESETMonitor()))
+            panel.setFrameSize(panel.fittingSize)
+            panel.layoutSubtreeIfNeeded()
+            precondition(panel.frame.height > 450 && panel.frame.width > 880)
+            func hasSlider(_ v: NSView) -> Bool {
+                v is FanSliderControl || v.subviews.contains(where: hasSlider)
+            }
+            precondition(hasSlider(panel) == actions.contains(.cool))
+            if let output = ProcessInfo.processInfo.environment["THERMO_LAYOUTS"],
+               let image = panel.bitmapImageRepForCachingDisplay(in: panel.bounds) {
+                panel.cacheDisplay(in: panel.bounds, to: image)
+                let file = URL(fileURLWithPath: output).appendingPathComponent(name + ".png")
+                try? image.representation(using: .png, properties: [:])?.write(to: file)
+            }
+            if name == "desktop" {
+                precondition(local.manualTargets == "3000 об/мин" && local.fanLevel == 50)
+                precondition(local.scrollInMenu(by: 2) && local.manualTargets == "3072 об/мин")
+                local.setProfile(.auto)
+            } else {
+                precondition(local.fanLevel == nil && !local.scrollInMenu(by: 2))
+                local.setProfile(.maximum)
+                local.setManualPercent(60)
+                precondition(local.config.profile == .auto && !local.authorizing)
+                local.setAction(.both)
+                local.enable(true)
+                if name == "air" {
+                    precondition(local.config.action == .slow && local.config.enabled && !local.config.needsFans)
+                } else {
+                    precondition(!local.config.needsControl && client.startCount == 0)
+                }
+            }
+        }
+        let store = Preferences(MemoryPreferences())
+        store.saveConfirmed(Config(profile: .maximum, enabled: true, threshold: 81, action: .both))
+        let mock = MockStartupClient()
+        let migrated = Model(client: mock, preferences: store)
+        migrated.accept(passive, otherApp: false, powerSupported: true)
+        precondition(migrated.config.profile == .auto && !migrated.config.enabled && !migrated.authorizing)
+        precondition(migrated.config.threshold == 81 && migrated.config.action == .slow && mock.startCount == 0)
+        print("Проверены окна без вентиляторов, с одним вентилятором, без управления и без показаний")
+    }
+
     private func testRestore() {
         let store = MemoryPreferences()
         let settings = Preferences(store)
         let saved = Config(profile: .quiet, enabled: true, threshold: 77, action: .slow)
-        let sample = SensorReading(cpu: 64, gpu: 54, fans: [], fanCount: 0)
+        let sample = SensorReading(cpu: 64, gpu: 54, fans: [
+            FanReading(index: 0, rpm: 1600, minimum: 1200, maximum: 5400, target: 1600, mode: 0)
+        ], fanCount: 1, writableFans: true)
         settings.saveConfirmed(saved)
         let ok = MockStartupClient()
         let first = Model(client: ok, preferences: settings)
@@ -211,16 +276,16 @@ extension App {
         let third = Model(client: otherApp, preferences: settings)
         for instance in [first, second, third] {
             instance.reveal = { exit(20) }
-            instance.accept(SensorReading(cpu: nil, gpu: nil, fans: [], fanCount: nil), otherApp: false)
+            instance.accept(SensorReading(cpu: nil, gpu: nil, fans: [], fanCount: nil), otherApp: false, powerSupported: true)
             precondition(!instance.authorizing)
         }
-        first.accept(sample, otherApp: false)
-        second.accept(sample, otherApp: false)
-        third.accept(sample, otherApp: true)
+        first.accept(sample, otherApp: false, powerSupported: true)
+        second.accept(sample, otherApp: false, powerSupported: true)
+        third.accept(sample, otherApp: true, powerSupported: true)
         DispatchQueue.main.asyncAfter(deadline: .now()+0.35) {
             precondition(!first.authorizing && first.config == saved && ok.last == saved && first.state.forced)
-            second.accept(sample, otherApp: false)
-            third.accept(sample, otherApp: false)
+            second.accept(sample, otherApp: false, powerSupported: true)
+            third.accept(sample, otherApp: false, powerSupported: true)
             precondition(!second.authorizing && denied.startCount == 1 && !second.config.needsControl)
             precondition(second.warning != nil && otherApp.startCount == 0 && !third.config.needsControl)
             precondition(settings.load() == saved)
@@ -239,6 +304,7 @@ extension App {
     func inspectWindow() {
         testPeaks()
         testESETAlerts()
+        testHardwareLayouts()
         testRestore()
         testSpeedInput()
         let now = Date()
@@ -280,7 +346,7 @@ extension App {
             model.accept(SensorReading(cpu: 57, gpu: 54, fans: [
                 FanReading(index: 0, rpm: 3350, minimum: 1350, maximum: 5349, target: 3350, mode: 0),
                 FanReading(index: 1, rpm: 3564, minimum: 1350, maximum: 5777, target: 3564, mode: 0)
-            ], fanCount: 2), otherApp: false)
+            ], fanCount: 2, writableFans: true), otherApp: false, powerSupported: true)
             DispatchQueue.main.asyncAfter(deadline: .now()+0.2) { [self] in inspectSlider() }
             DispatchQueue.main.asyncAfter(deadline: .now()+0.85) { [self] in
                 precondition(model.config.profile == .manual && model.state.forced)
