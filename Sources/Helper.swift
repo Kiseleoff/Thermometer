@@ -44,7 +44,6 @@ struct Helper {
     static func main() {
         let args = CommandLine.arguments
         guard geteuid() == 0, args.count == 3, let uid = uid_t(args[1]), uid != 0,
-              hardwareString("hw.model") == "Mac17,6",
               let requirement = try? IPC.requirement(args[2], identifier: "ru.local.thermo") else { return }
         umask(0o077)
         let service = ThermoService(listener: NSXPCListener(machServiceName: IPC.name),

@@ -12,9 +12,6 @@ final class Client {
 
     func start() throws {
         guard connection == nil else { return }
-        guard hardwareString("hw.model") == "Mac17,6" else {
-            throw Failure("Управление доступно на MacBook Pro M5 Max (Mac17,6).")
-        }
         guard Installer.isCurrent else {
             throw Failure("Откройте меню правой кнопкой на температуре и выберите «Установить помощник».")
         }

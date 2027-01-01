@@ -93,7 +93,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     static func main() {
         #if !WINDOW_CHECK
-        // Эти режимы не читают конфигурацию вентилятора и не меняют обороты.
+        if CommandLine.arguments.count == 2, CommandLine.arguments[1] == "--check-hardware" {
+            let sample = Sensors().read()
+            let modes = try? PowerManager().readModes()
+            let controls = MacControls(sample, powerSupported: modes != nil)
+            func temperature(_ t: Double?) -> String { t.map { "\(Int($0)) °C" } ?? "нет показаний" }
+            print("Модель", hardwareString("hw.model"), "·", hardwareString("machdep.cpu.brand_string"))
+            print("Процессор", temperature(sample.cpu), "· графика", temperature(sample.gpu))
+            print("Вентиляторы", sample.fanCount.map(String.init) ?? "нет данных",
+                  "· регулировка", controls.fans ? "поддерживается" : "недоступна")
+            print("Энергосбережение", controls.power ? "поддерживается" : "недоступно",
+                  "· профили питания", modes?.count ?? 0)
+            return
+        }
+        // Проверка подписи и соединения не меняет обороты.
         if CommandLine.arguments.count == 2,
            ["--install-control", "--check-control", "--check-signature"].contains(CommandLine.arguments[1]) {
             do {
@@ -141,7 +154,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.imageScaling = .scaleNone
             button.setAccessibilityLabel("Термометр")
             wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-                guard let self, self.overTemperature(window: event.window, location: event.locationInWindow) else {
+                guard let self, self.model.controls.fans, self.overTemperature(window: event.window, location: event.locationInWindow) else {
                     return event
                 }
                 self.turnFans(self.wheel.steps(for: event))
@@ -274,7 +287,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowItem.submenu = submenu
         submenu.addItem(withTitle: "История температуры", action: #selector(showHistory), keyEquivalent: "i").target = self
         submenu.addItem(withTitle: "Нагрузка на процессор", action: #selector(showProcessor), keyEquivalent: "l").target = self
-        submenu.addItem(withTitle: "Сканирование NOD32", action: #selector(showESET), keyEquivalent: "e").target = self
+        if eset.available {
+            submenu.addItem(withTitle: "Сканирование NOD32", action: #selector(showESET), keyEquivalent: "e").target = self
+        }
         submenu.addItem(withTitle: "Свернуть", action: #selector(minimizeCurrent), keyEquivalent: "m").target = self
         submenu.addItem(withTitle: "Закрыть окно", action: #selector(closeCurrent), keyEquivalent: "w").target = self
         NSApp.mainMenu = menu
@@ -316,8 +331,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let profile = model.config.profile == .manual ? "Вручную · " + (model.manualTargets ?? "") : model.config.profile.name
         let status = model.warning ?? (model.state.manualBoost ? "Обороты усилены из-за нагрева" : model.statusDescription)
         let attention = eset.unread ? "Высокая нагрузка ESET\n" + (eset.alerts.first?.description ?? "") + "\n" : ""
-        button.toolTip = attention + "Термометр  ·  \(text)C\n\(status)\n\(profile)\n\(model.scale.hint)\n" +
-            "Колёсико - обороты вентиляторов\nЛевый клик - окно, правый - меню\n⌥ + клик - нагрузка на процессор"
+        let cooling = model.controls.fans ? "\(profile) · колёсико меняет обороты" : model.coolingStatus
+        button.toolTip = attention + "Термометр  ·  \(text)C\n\(status)\n\(cooling)\n\(model.scale.hint)\n" +
+            "Левый клик - окно, правый - меню\n⌥ + клик - нагрузка на процессор"
     }
 
     @objc private func menuClick(_ sender: NSStatusBarButton) {
@@ -328,13 +344,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let load = menu.addItem(withTitle: "Нагрузка на процессор", action: #selector(showProcessor), keyEquivalent: "")
             load.target = self
             load.image = NSImage(systemSymbolName: "waveform.path.ecg", accessibilityDescription: nil)
-            let scan = menu.addItem(withTitle: eset.unread ? "NOD32 · высокая нагрузка" : "Сканирование NOD32",
-                                    action: #selector(showESET), keyEquivalent: "")
-            scan.target = self
-            scan.image = NSImage(systemSymbolName: eset.unread ? "bell.badge.fill" : "shield.lefthalf.filled", accessibilityDescription: nil)
+            if eset.available {
+                let scan = menu.addItem(withTitle: eset.unread ? "NOD32 · высокая нагрузка" : "Сканирование NOD32",
+                                        action: #selector(showESET), keyEquivalent: "")
+                scan.target = self
+                scan.image = NSImage(systemSymbolName: eset.unread ? "bell.badge.fill" : "shield.lefthalf.filled", accessibilityDescription: nil)
+            }
             menu.addItem(withTitle: "История температуры", action: #selector(showHistory), keyEquivalent: "").target = self
-            menu.addItem(.separator())
-            for profile in Profile.allCases {
+            if model.controls.fans { menu.addItem(.separator()) }
+            for profile in Profile.allCases where model.controls.fans {
                 let speed = model.config.manualPercent
                 let title = profile == .manual ? "Вручную · " + (speed == 0 ? "минимум" : "\(speed) %") : profile.name
                 let entry = menu.addItem(withTitle: title, action: #selector(profileClick), keyEquivalent: "")
@@ -343,11 +361,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 entry.image = NSImage(systemSymbolName: profile.symbol, accessibilityDescription: nil)
                 entry.state = profile == model.config.profile ? .on : .off
             }
-            menu.addItem(.separator())
-            let trigger = menu.addItem(withTitle: "При \(model.config.threshold) °C - \(model.config.action.name.lowercased())",
-                                       action: #selector(toggleRule), keyEquivalent: "")
-            trigger.target = self
-            trigger.state = model.config.enabled ? .on : .off
+            if model.controls.available {
+                menu.addItem(.separator())
+                let trigger = menu.addItem(withTitle: "При \(model.config.threshold) °C - \(model.config.action.name.lowercased())",
+                                           action: #selector(toggleRule), keyEquivalent: "")
+                trigger.target = self
+                trigger.state = model.config.enabled ? .on : .off
+            }
             menu.addItem(.separator())
             let status = SMAppService.mainApp.status
             let login = menu.addItem(withTitle: status == .requiresApproval ? "Разрешить запуск при входе…" : "Запускать при входе",
@@ -355,13 +375,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             login.target = self
             login.state = status == .enabled ? .on : (status == .requiresApproval ? .mixed : .off)
             let serviceMenu = NSMenu(title: "Помощник")
-            let helper = menu.addItem(withTitle: "Системный помощник", action: nil, keyEquivalent: "")
-            helper.submenu = serviceMenu
-            if !Installer.isCurrent {
+            if model.controls.available && !Installer.isCurrent {
                 serviceMenu.addItem(withTitle: "Установить помощник…", action: #selector(installHelper), keyEquivalent: "").target = self
             }
             if Installer.exists {
                 serviceMenu.addItem(withTitle: "Удалить помощник…", action: #selector(removeHelper), keyEquivalent: "").target = self
+            }
+            if !serviceMenu.items.isEmpty {
+                menu.addItem(withTitle: "Системный помощник", action: nil, keyEquivalent: "").submenu = serviceMenu
             }
             menu.addItem(withTitle: "Как это работает", action: #selector(about), keyEquivalent: "").target = self
             menu.addItem(withTitle: "Завершить «Термометр»", action: #selector(NSApp.terminate(_:)), keyEquivalent: "q")
@@ -419,19 +440,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let alert = NSAlert()
         alert.messageText = "Термометр"
         alert.informativeText = """
-        В строке меню показана самая высокая температура датчиков процессора и графики. Обновление каждые 2 секунды.
+        \(model.temperatureHint) Обновление каждые 2 секунды.
 
-        «Авто» оставляет управление вентиляторами системе. Остальные режимы меняют обороты обоих вентиляторов. Для них нужен системный помощник. Установка подтверждается один раз.
-
-        Колёсико над температурой в строке меню или над ползунком меняет обороты обоих вентиляторов. Любой готовый режим отменяет ручную регулировку.
+        \(model.controls.fans ? "В режиме «Авто» обороты выбирает macOS. Колёсико над температурой или ползунком меняет обороты вручную. Любой готовый режим отменяет ручную регулировку." : model.coolingStatus + ". Ручное управление обдувом недоступно.")
 
         Справа показана нагрузка приложений и служб. Листок замедляет активные процессы программы примерно до половины ядра на процесс. Повторное нажатие снимает ограничение. Правый клик позволяет выбрать лимит или снизить приоритет. Крестик открывает выбор обычного или принудительного завершения.
 
-        Во вкладке NOD32 можно запустить проверку, поставить её на паузу и продолжить. Если один процесс ESET занимает более 50 % ядра дольше минуты, появится предупреждение.
+        Если установлен ESET, во вкладке NOD32 можно запустить проверку, поставить её на паузу и продолжить. Если один процесс ESET занимает более 50 % ядра дольше минуты, появится предупреждение.
 
-        Правило при нагреве действует отдельно. Оно усиливает обдув до максимума или временно включает энергосбережение для сети и батареи. Прежние настройки возвращаются после 20 секунд на 5 °C ниже порога.
+        \(model.controls.available ? "В разделе «При нагреве» доступны действия для этого Mac. Для них требуется системный помощник. Прежние настройки возвращаются после 20 секунд на 5 °C ниже порога." : "Порог задаёт цвет температуры. Управление охлаждением и питанием недоступно.")
 
-        После входа в систему «Термометр» появляется в строке меню. Он запоминает выбранный режим и настройки правила. Управление помощником доступно по правому клику на температуре.
+        После входа в систему «Термометр» появляется в строке меню. Он запоминает выбранный режим и настройки правила.
 
         Закрытие и сворачивание прячут окно. Нажмите на температуру справа вверху, чтобы вернуться. Правый клик открывает меню режимов и команду выхода.
         """
@@ -444,6 +463,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func showESET() {
+        guard eset.available else { showProcessor(); return }
         showWindow()
         processor.atPeak = false
         eset.setPanel(true)

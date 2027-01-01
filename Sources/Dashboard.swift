@@ -71,19 +71,20 @@ private struct HistoryChart: View {
 private struct Tachometer: View {
     let index: Int
     let reading: FanReading?
+    let single: Bool
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "fanblades.fill").font(.system(size: 22)).foregroundStyle(mintGlow)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text("Вент. \(index + 1)").font(.system(size: 12, weight: .medium)).opacity(0.8)
+                    Text(single ? "Вентилятор" : "Вент. \(index + 1)").font(.system(size: 12, weight: .medium)).opacity(0.8)
                     Spacer(minLength: 4)
                     Text(reading?.rpm.map { String(Int($0.rounded())) } ?? "-")
                         .font(.system(size: 16, weight: .semibold)).monospacedDigit()
                     Text("об/мин").font(.system(size: 11)).opacity(0.8)
                 }
                 GeometryReader { geo in
-                    let fraction = min(1, max(0, (reading?.rpm ?? 0) / max(1, reading?.maximum ?? 1)))
+                    let fraction = reading?.maximum.flatMap { $0 > 0 ? min(1, max(0, (reading?.rpm ?? 0) / $0)) : nil } ?? 0
                     Capsule().fill(.white.opacity(0.17)).overlay(alignment: .leading) {
                         Capsule().fill(mintGlow.opacity(0.82)).frame(width: geo.size.width * fraction)
                     }
@@ -124,7 +125,7 @@ private struct Overview: View {
                     }
                 }
                 .frame(width: 191, alignment: .leading)
-                .help("Самая высокая температура среди датчиков процессора и графики.\n" + model.scale.hint)
+                .help(model.temperatureHint + "\n" + model.scale.hint)
                 Button { model.showHistory?() } label: {
                     HistoryChart(points: model.history, threshold: model.config.enabled ? model.config.threshold : nil)
                         .frame(height: 102).padding(7)
@@ -138,10 +139,25 @@ private struct Overview: View {
             }
             Rectangle().fill(.white.opacity(0.16)).frame(height: 1)
             HStack(spacing: 22) {
-                ForEach(0..<2, id: \.self) { i in
-                    Tachometer(index: i, reading: model.reading?.fans.first(where: { $0.index == i }))
+                if let fans = model.reading?.fans, !fans.isEmpty {
+                    if fans.count <= 2 {
+                        ForEach(fans, id: \.index) { fan in
+                            Tachometer(index: fan.index, reading: fan, single: fans.count == 1)
+                        }
+                    } else {
+                        Label("Вентиляторов: \(fans.count)", systemImage: "fanblades.fill")
+                        Spacer()
+                        let speeds = fans.compactMap(\.rpm)
+                        if let low = speeds.min(), let high = speeds.max() {
+                            Text("\(Int(low)) - \(Int(high)) об/мин").monospacedDigit()
+                        }
+                    }
+                } else {
+                    Label(model.isFanless ? "Охлаждение" : model.coolingStatus, systemImage: model.isFanless ? "leaf.fill" : "info.circle")
+                    Spacer()
+                    if model.isFanless { Text("Пассивное").foregroundStyle(mintGlow) }
                 }
-            }
+            }.font(.system(size: 13, weight: .medium)).frame(height: 30)
         }
         .padding(.horizontal, 22).padding(.vertical, 19)
         .foregroundStyle(.white)
@@ -198,7 +214,7 @@ struct Dashboard: View {
         if model.config.profile == .manual {
             if model.state.manualBoost { return "Из-за нагрева обороты временно выше заданных." }
             if let targets = model.manualTargets {
-                if model.config.manualPercent == 100 { return "Заданы максимальные обороты обоих вентиляторов - \(targets)." }
+                if model.config.manualPercent == 100 { return "Заданы максимальные обороты - \(targets)." }
                 return "Задано \(targets). При сильном нагреве обороты вырастут."
             }
         }
@@ -222,11 +238,48 @@ struct Dashboard: View {
                 .frame(width: 46, alignment: .trailing)
         }
     }
+    private var coolingSummary: some View {
+        let condition = ProcessInfo.processInfo.thermalState
+        let label: String
+        switch condition {
+        case .nominal: label = "В норме"
+        case .fair: label = "Умеренный нагрев"
+        case .serious: label = "Сильный нагрев"
+        case .critical: label = "Критический нагрев"
+        @unknown default: label = "Нет данных"
+        }
+        let info: String
+        if model.reading == nil { info = "Проверяю датчики и доступные режимы питания…" }
+        else if model.peak == nil { info = "Температура недоступна. Состояние нагрева сообщает macOS. Нагрузку приложений можно проверить справа." }
+        else if model.isFanless { info = "Этот Mac охлаждается без вентиляторов. Чтобы уменьшить нагрев, ограничьте нагрузку приложений справа." }
+        else { info = "Ручная регулировка обдува на этом Mac недоступна. Можно следить за нагревом и ограничивать нагрузку приложений." }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Состояние по данным macOS").font(.system(size: 16, weight: .semibold))
+                Spacer()
+                if model.authorizing { ProgressView().controlSize(.small) }
+                Text(label).font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(condition == .nominal ? accent : Color.orange)
+            }
+            HStack(spacing: 5) {
+                ForEach(0..<4, id: \.self) { index in
+                    Capsule().fill(index > condition.rawValue ? Color.primary.opacity(0.09)
+                        : [accent, Color.yellow, .orange, .red][index])
+                }
+            }.frame(height: 5).accessibilityHidden(true)
+            Text(info).font(.system(size: 12)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }.frame(minHeight: 91, alignment: .center)
+    }
+
     private var actionInfo: String {
+        if !model.controls.available {
+            return "Порог меняет цвет индикатора. Автоматическое управление температурой недоступно."
+        }
         let back = model.config.threshold - 5
         if model.config.enabled { return "Возврат к прежним настройкам через 20 секунд при \(back) °C или ниже." }
         switch model.config.action {
-        case .cool: return "По достижении порога вентиляторы перейдут на максимум."
+        case .cool: return "По достижении порога обороты вырастут до максимума."
         case .slow: return "При нагреве Mac временно перейдёт в режим энергосбережения."
         case .both: return "При нагреве включатся максимальный обдув и энергосбережение."
         }
@@ -246,29 +299,37 @@ struct Dashboard: View {
     private var controls: some View {
         VStack(spacing: 0) {
             Overview(model: model)
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("Вентиляторы").font(.system(size: 16, weight: .semibold))
-                    Spacer()
-                    if model.authorizing { ProgressView().controlSize(.small) }
-                    speedControl
-                }.frame(height: 22)
-                Choice(options: Profile.allCases.filter { $0 != .manual }, selected: model.config.profile,
-                       title: { $0.name }, symbol: { $0.symbol }, choose: model.setProfile)
-                    .disabled(model.authorizing)
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: model.external ? "exclamationmark.circle" : "info.circle")
-                        .foregroundStyle(model.external ? .orange : .secondary)
-                    Text(fanInfo).lineLimit(2).fixedSize(horizontal: false, vertical: true)
-                }.font(.system(size: 12)).foregroundStyle(.secondary)
+            Group {
+                if model.controls.fans {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text(model.fanHeading).font(.system(size: 16, weight: .semibold))
+                            Spacer()
+                            if model.authorizing { ProgressView().controlSize(.small) }
+                            speedControl
+                        }.frame(height: 22)
+                        Choice(options: Profile.allCases.filter { $0 != .manual }, selected: model.config.profile,
+                               title: { $0.name }, symbol: { $0.symbol }, choose: model.setProfile)
+                            .disabled(model.authorizing)
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: model.external ? "exclamationmark.circle" : "info.circle")
+                                .foregroundStyle(model.external ? .orange : .secondary)
+                            Text(fanInfo).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }.font(.system(size: 12)).foregroundStyle(.secondary)
+                    }
+                } else {
+                    coolingSummary
+                }
             }.padding(.top, 19).padding(.horizontal, 4)
             Divider().padding(.vertical, 17)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("При нагреве").font(.system(size: 16, weight: .semibold))
+                    Text(model.controls.available ? "При нагреве" : "Цвет индикатора").font(.system(size: 16, weight: .semibold))
                     Spacer()
-                    Toggle("Реагировать на нагрев", isOn: Binding(get: { model.config.enabled }, set: model.enable))
-                        .toggleStyle(.switch).labelsHidden().disabled(model.authorizing).tint(teal)
+                    if model.controls.available {
+                        Toggle("Реагировать на нагрев", isOn: Binding(get: { model.config.enabled }, set: model.enable))
+                            .toggleStyle(.switch).labelsHidden().disabled(model.authorizing).tint(teal)
+                    }
                 }
                 HStack(spacing: 14) {
                     Text("Порог").font(.system(size: 13, weight: .medium))
@@ -283,9 +344,19 @@ struct Dashboard: View {
                                 in: Config.limits).labelsHidden()
                     }
                 }.frame(height: 27).disabled(model.authorizing)
-                Choice(options: HeatAction.allCases, selected: model.config.action,
-                       title: { $0.name }, choose: model.setAction)
-                    .disabled(model.authorizing)
+                if model.controls.actions.count > 1 {
+                    Choice(options: model.controls.actions, selected: model.config.action,
+                           title: { $0.name }, choose: model.setAction)
+                        .disabled(model.authorizing)
+                } else if let action = model.controls.actions.first {
+                    Label(action.name, systemImage: action == .slow ? "leaf" : "fanblades")
+                        .foregroundStyle(accent).font(.system(size: 13, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                        .background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+                } else {
+                    Text(model.scale.hint).font(.system(size: 12)).foregroundStyle(.secondary)
+                        .frame(minHeight: 38)
+                }
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: model.config.enabled ? "arrow.uturn.backward.circle" : "info.circle")
                     Text(actionInfo).fixedSize(horizontal: false, vertical: true)

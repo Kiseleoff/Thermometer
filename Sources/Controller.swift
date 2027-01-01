@@ -21,11 +21,13 @@ final class Controller {
     }
 
     var policy = ThermalPolicy()
+    private var powerVerified = false
     var lastPowerCheck = -100.0
     var abnormalSince: Double?
 
     func reset() throws {
         policy = ThermalPolicy()
+        powerVerified = false
         abnormalSince = nil
         var issue: Error?
         do { try fans.apply(fraction: nil) } catch { issue = error }
@@ -45,15 +47,19 @@ final class Controller {
         }
         guard !config.needsFans || !request.conflict else { throw Failure(conflictWarning) }
         let sample = read()
-        guard let cpu = sample.cpu, let gpu = sample.gpu else {
+        guard let peak = sample.controlPeak else {
             throw Failure("Нет связи с датчиками температуры. Управление приостановлено.")
         }
+        if config.needsFans && !sample.canControlFans {
+            throw Failure("Управление обдувом недоступно. Проверьте датчики и параметры вентиляторов.")
+        }
+        if config.needsPower && !powerVerified {
+            _ = try power.readModes()
+            powerVerified = true
+        }
         let now = now()
-        let decision = policy.update(config, peak: max(cpu, gpu), time: now, thermal: thermal())
+        let decision = policy.update(config, peak: peak, time: now, thermal: thermal())
         if decision.fraction != nil {
-            guard sample.fanCount == 2, sample.fans.count == 2, sample.fans.allSatisfy({ $0.rpm != nil }) else {
-                throw Failure("Не удалось измерить обороты обоих вентиляторов.")
-            }
             if fans.isControlling && sample.fans.contains(where: {
                 ($0.rpm ?? 0) < max(400, 0.6 * ($0.target ?? 0))
             }) {
@@ -64,7 +70,7 @@ final class Controller {
             } else { abnormalSince = nil }
         } else { abnormalSince = nil }
 
-        try fans.apply(fraction: decision.fraction)
+        try fans.apply(fraction: decision.fraction, expectedCount: sample.fanCount)
         if decision.limit != power.isLimited || (decision.limit && now - lastPowerCheck > 15) {
             try power.setLimited(decision.limit)
             lastPowerCheck = now

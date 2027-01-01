@@ -371,7 +371,7 @@ struct ProcessorPanel: View {
                     .font(.system(size: 22, weight: .semibold, design: .rounded)).monospacedDigit()
                     .foregroundStyle(accent).help("Общая загрузка всех ядер")
             }
-            Choice(options: [0, 1, 2], selected: eset.showsPanel ? 2 : (monitor.atPeak ? 1 : 0),
+            Choice(options: eset.available ? [0, 1, 2] : [0, 1], selected: eset.showsPanel ? 2 : (monitor.atPeak ? 1 : 0),
                    title: { ["Сейчас", "Пик за 5 мин", "NOD32"][$0] },
                    symbol: { ["waveform.path.ecg", "chart.line.uptrend.xyaxis",
                               eset.unread ? "bell.badge.fill" : "shield.lefthalf.filled"][$0] }) {

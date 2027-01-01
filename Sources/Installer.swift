@@ -35,7 +35,9 @@ enum Installer {
 
     static func script(source: String, uid: uid_t, hash: String) throws -> String {
         let encoded = try plist(uid: uid, hash: hash).base64EncodedString()
-        let requirement = try IPC.requirement(helperCodeHash, identifier: IPC.name)
+        // Универсальная программа подписана отдельно для каждой архитектуры.
+        let arm = try IPC.requirement(helperArmHash, identifier: IPC.name)
+        let intel = try IPC.requirement(helperIntelHash, identifier: IPC.name)
         guard helperFingerprint.count == 64 && helperFingerprint.allSatisfy(\.isHexDigit) else { throw IPC.invalid }
         // Копируем файл во временный каталог root перед проверкой. Из каталога
         // пользователя с повышенными правами ничего не запускается.
@@ -48,7 +50,8 @@ enum Installer {
         digest=$(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/shasum -a 256 "$d/control" | /usr/bin/cut -d ' ' -f 1)
         test "$digest" = \(quote(helperFingerprint))
         /bin/chmod 700 "$d/control"
-        /usr/bin/codesign --verify --strict -R \(quote("=" + requirement)) "$d/control"
+        /usr/bin/codesign --verify --strict -a arm64 -R \(quote("=" + arm)) "$d/control"
+        /usr/bin/codesign --verify --strict -a x86_64 -R \(quote("=" + intel)) "$d/control"
         /usr/bin/printf '%s' \(quote(encoded)) | /usr/bin/base64 -D > "$d/job.plist"
         /usr/bin/plutil -lint "$d/job.plist" >/dev/null
         test ! -L \(executable)
@@ -90,11 +93,14 @@ enum Installer {
     }
 
     static func install() throws {
-        guard Bundle.main.bundleIdentifier == IPC.appID, hardwareString("hw.model") == "Mac17,6",
-              getuid() != 0 else { throw IPC.invalid }
+        guard Bundle.main.bundleIdentifier == IPC.appID, getuid() != 0 else { throw IPC.invalid }
+        let controls = MacControls(Sensors().read(), powerSupported: (try? PowerManager().readModes()) != nil)
+        guard controls.available else {
+            throw Failure("На этом Mac сейчас доступен только мониторинг. Устанавливать помощник не требуется.")
+        }
         let source = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ThermoControl").path
         let command = try script(source: source, uid: getuid(), hash: IPC.currentHash())
-        try authorize(command, "Термометр установит системный помощник для вентиляторов и режима питания. Подтвердите установку один раз. Пароль не сохраняется.")
+        try authorize(command, "Термометр установит системный помощник для управления охлаждением или питанием. Подтвердите установку один раз. Пароль не сохраняется.")
         try check()
     }
 

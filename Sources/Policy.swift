@@ -25,7 +25,7 @@ enum Profile: String, CaseIterable, Codable {
         case .auto: "Обороты регулирует macOS."
         case .quiet: "При небольшой нагрузке вентиляторы работают тише."
         case .standard: "При нагреве обороты растут быстрее, чем в тихом режиме."
-        case .maximum: "Оба вентилятора работают на максимальных оборотах."
+        case .maximum: "Максимальные обороты для каждого вентилятора."
         case .manual: "При сильном нагреве обороты автоматически увеличатся."
         }
     }
@@ -50,9 +50,37 @@ struct Config: Codable, Equatable {
     var manualPercent: Int = 50
     var manualFraction: Double { Double(manualPercent) / 100 }
     var needsFans: Bool { profile != .auto || (enabled && action != .slow) }
+    var needsPower: Bool { enabled && action != .cool }
     var needsControl: Bool { profile != .auto || enabled }
     static let limits = 50...95
     static let manualRange = 0...100
+}
+
+/// Возможности зависят от показаний и доступных органов управления,
+/// а не от серийного номера или списка идентификаторов компьютеров.
+struct MacControls: Equatable {
+    let fans: Bool
+    let power: Bool
+
+    init(_ reading: SensorReading?, powerSupported: Bool) {
+        fans = reading?.canControlFans == true
+        power = powerSupported && reading?.controlPeak != nil
+    }
+
+    var available: Bool { fans || power }
+
+    var actions: [HeatAction] {
+        switch (fans, power) {
+        case (true, true): return HeatAction.allCases
+        case (true, false): return [.cool]
+        case (false, true): return [.slow]
+        case (false, false): return []
+        }
+    }
+
+    func permits(_ config: Config) -> Bool {
+        (!config.needsFans || fans) && (!config.needsPower || power)
+    }
 }
 
 struct Request: Codable {

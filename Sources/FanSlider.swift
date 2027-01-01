@@ -74,7 +74,7 @@ struct FanSlider: NSViewRepresentable {
         slider.isContinuous = true
         slider.target = slider
         slider.action = #selector(FanSliderControl.applyPosition)
-        slider.setAccessibilityLabel("Скорость обоих вентиляторов")
+        slider.setAccessibilityLabel("Скорость обдува")
         let help = "Прокрутите колёсико или перетащите ползунок для ручной регулировки. " +
             "Шкала идёт от минимальных до максимальных оборотов каждого вентилятора."
         slider.toolTip = help

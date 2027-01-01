@@ -59,7 +59,31 @@ final class Model: ObservableObject {
     @Published private(set) var authorizing = false
     @Published private(set) var otherApp = false
     @Published var warning: String?
-    let chip = hardwareString("machdep.cpu.brand_string")
+    @Published private(set) var powerSupported = false
+    var controls: MacControls { MacControls(reading, powerSupported: powerSupported) }
+    var isFanless: Bool { reading?.fanCount == 0 }
+    var fanHeading: String { reading?.fanCount == 1 ? "Вентилятор" : "Вентиляторы" }
+    var coolingStatus: String {
+        if reading == nil { return "Определяю тип охлаждения" }
+        if isFanless { return "Без вентиляторов" }
+        if reading?.fanCount == nil { return "Нет данных о вентиляторах" }
+        if !controls.fans { return "Регулировка оборотов недоступна" }
+        return fanHeading
+    }
+    var temperatureHint: String {
+        switch (reading?.cpu, reading?.gpu) {
+        case (.some, .some): return "Самая высокая температура доступных датчиков процессора и графики."
+        case (.some, nil): return "Температура процессора. Отдельных показаний графики нет."
+        case (nil, .some): return "Температура графики. Датчик процессора недоступен."
+        default: return "Показания температуры недоступны."
+        }
+    }
+    let chip: String = {
+        let brand = hardwareString("machdep.cpu.brand_string")
+        guard !brand.isEmpty else { return "Mac" }
+        return brand.replacingOccurrences(of: "(R)", with: "")
+            .replacingOccurrences(of: "(TM)", with: "").components(separatedBy: " CPU").first ?? brand
+    }()
     var refreshStatus: (() -> Void)?
     var reveal: (() -> Void)?
     var showHistory: (() -> Void)?
@@ -70,6 +94,8 @@ final class Model: ObservableObject {
     private let samples = DispatchQueue(label: "ru.local.thermo.read", qos: .utility)
     private let commands = DispatchQueue(label: "ru.local.thermo.control", qos: .userInitiated)
     private let sensors = Sensors()
+    // Читается только в очереди samples. Не запускаем pmset при каждом замере.
+    private var powerProbe: Bool?
     private let client: ControlClient
     private let preferences: Preferences
     private var pendingRestore: Config?
@@ -96,7 +122,7 @@ final class Model: ObservableObject {
     // В готовых режимах ползунок следует за текущей скоростью. Первое
     // движение колеса начинает регулировку с неё, без скачка к старой уставке.
     var fanLevel: Int? {
-        guard let reading, reading.fans.count == 2, reading.cpu != nil, reading.gpu != nil else { return nil }
+        guard let reading, reading.canControlFans else { return nil }
         var sum = 0.0
         for fan in reading.fans {
             guard let low = fan.minimum, let high = fan.maximum, high > low,
@@ -109,12 +135,12 @@ final class Model: ObservableObject {
     }
 
     var manualTargets: String? {
-        guard let fans = reading?.fans, fans.count == 2 else { return nil }
+        guard controls.fans, let fans = reading?.fans else { return nil }
         let speeds = fans.compactMap { fan -> String? in
             guard let low = fan.minimum, let high = fan.maximum, high > low else { return nil }
             return String(Int((low + (high - low) * config.manualFraction).rounded()))
         }
-        return speeds.count == 2 ? speeds.joined(separator: " и ") + " об/мин" : nil
+        return speeds.count == fans.count ? speeds.joined(separator: " и ") + " об/мин" : nil
     }
     var statusDescription: String {
         if authorizing { return "Подключаю помощник" }
@@ -160,18 +186,35 @@ final class Model: ObservableObject {
         readingNow = true
         samples.async { [self] in
             let sample = sensors.read()
+            let powerAvailable = powerProbe ?? ((try? PowerManager().readModes()) != nil)
+            powerProbe = powerAvailable
             DispatchQueue.main.async { [self] in
                 readingNow = false
                 let current = !NSRunningApplication.runningApplications(withBundleIdentifier:
                     "com.crystalidea.macsfancontrol").isEmpty
-                accept(sample, otherApp: current)
+                accept(sample, otherApp: current, powerSupported: powerAvailable)
             }
         }
     }
 
-    func accept(_ sample: SensorReading, otherApp current: Bool) {
+    func accept(_ sample: SensorReading, otherApp current: Bool, powerSupported supported: Bool) {
         guard !quitting, !sleeping else { return }
         reading = sample
+        if powerSupported != supported { powerSupported = supported }
+        let available = controls
+        // Если перенесли настройки на другой Mac, не заменяем включённое
+        // действие новым без выбора пользователя.
+        if config.needsControl && !available.permits(config) {
+            config.profile = .auto
+            config.enabled = false
+            state = ControlState()
+            warning = "Датчики или управление недоступны. «Термометр» приостановил управление."
+            cancelSpeedUpdate()
+            if session || sending { sync() }
+        }
+        if !config.enabled, !available.actions.contains(config.action), let action = available.actions.first {
+            config.action = action
+        }
         if current != otherApp { otherApp = current }
         if !external && warning == conflictWarning { warning = nil }
         let now = Date()
@@ -182,11 +225,14 @@ final class Model: ObservableObject {
             history.append(point)
             recordSample?(point)
         }
-        if let saved = pendingRestore, sample.cpu != nil, sample.gpu != nil {
+        if var saved = pendingRestore, sample.controlPeak != nil {
             // Погашаем попытку до запуска помощника. Отказ или конфликт не
             // должны повторять запрос разрешения при каждом новом измерении.
             pendingRestore = nil
-            if saved.needsFans && external {
+            if !saved.enabled { saved.action = config.action }
+            if !available.permits(saved) {
+                warning = "Сохранённый режим недоступен на этом Mac. Выберите новые настройки."
+            } else if saved.needsFans && external {
                 warning = conflictWarning
             } else {
                 restoredSession = true
@@ -204,7 +250,12 @@ final class Model: ObservableObject {
         poll()
     }
 
-    func setProfile(_ profile: Profile) { var c = config; c.profile = profile; change(c) }
+    func setProfile(_ profile: Profile) {
+        guard profile == .auto || controls.fans else { return }
+        var c = config
+        c.profile = profile
+        change(c)
+    }
     func setManualPercent(_ percent: Int) {
         guard Config.manualRange.contains(percent), fanLevel != nil else { return }
         var next = config
@@ -227,8 +278,14 @@ final class Model: ObservableObject {
         }
         return true
     }
-    func enable(_ on: Bool) { var c = config; c.enabled = on; change(c) }
+    func enable(_ on: Bool) {
+        guard !on || controls.actions.contains(config.action) else { return }
+        var c = config
+        c.enabled = on
+        change(c)
+    }
     func setAction(_ action: HeatAction) {
+        guard controls.actions.contains(action) else { return }
         if !config.needsControl {
             guard !authorizing, !sleeping, !quitting else { return }
             config.action = action
@@ -262,8 +319,8 @@ final class Model: ObservableObject {
             reveal?()
             return
         }
-        if new.needsControl && (reading?.cpu == nil || reading?.gpu == nil) {
-            warning = "Нет полных показаний температуры. Повторите после подключения датчиков."
+        if !controls.permits(new) {
+            warning = "Это действие недоступно на данном Mac. Проверьте датчики и настройки."
             reveal?()
             return
         }
@@ -295,7 +352,11 @@ final class Model: ObservableObject {
         sleeping = value
         if value { flushSamples?() }
         if session || sending { sync() }
-        if !value { history.removeAll(); poll() }
+        if !value {
+            history.removeAll()
+            samples.async { [weak self] in self?.powerProbe = nil }
+            poll()
+        }
     }
 
     private func sync() {

@@ -13,7 +13,7 @@ private enum FanFailure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .permission: return "Для управления вентиляторами нужны права администратора."
-        case .unsupported: return "Не удалось проверить параметры двух вентиляторов."
+        case .unsupported: return "Не удалось подтвердить поддержку управления вентиляторами на этом Mac."
         case .busy: return "Вентиляторами уже управляет другая программа. Выберите в ней автоматический режим."
         case .system: return "Система взяла управление вентиляторами на себя."
         case .lost: return "Другая программа изменила обороты. Управление остановлено."
@@ -23,11 +23,18 @@ private enum FanFailure: LocalizedError {
     }
 }
 
-/// Вызывается на одной последовательной очереди помощника. Поддерживается
-/// проверенная на M5 схема с двумя ключами режима F0md и F1md.
+/// Вызывается на одной последовательной очереди помощника.
 final class FanController {
+    private struct Channel: Equatable {
+        let modeKey: String
+        let low: Double
+        let high: Double
+    }
+
     private let connect: () throws -> FanRegisters
     private var device: FanRegisters?
+    // Для возврата в автоматику используем именно те ключи, которыми завладели.
+    private var channels = [Channel]()
     // До подтверждения записи допустимы обе цели - старая и новая.
     // После подтверждения сохраняем одну, чтобы замечать чужие изменения.
     private var owned = [Int: [Double]]()
@@ -35,9 +42,13 @@ final class FanController {
 
     init() {
         connect = {
+            #if arch(arm64)
             guard geteuid() == 0 else { throw FanFailure.permission }
             guard let smc = SMC() else { throw FanFailure.unsupported }
             return smc
+            #else
+            throw FanFailure.unsupported
+            #endif
         }
     }
 
@@ -45,36 +56,75 @@ final class FanController {
 
     deinit { try? restore() }
 
-    func apply(fraction: Double?) throws {
+    /// Общая для приложения и помощника проверка. Ничего не записывает.
+    /// Режим 1 возможен у уже работающего помощника. Право управления
+    /// проверяется отдельно перед каждой записью.
+    static func supports(_ registers: FanRegisters) -> Bool {
+        (try? inspect(registers)) != nil
+    }
+
+    private static func inspect(_ smc: FanRegisters) throws -> [Channel] {
+        #if !arch(arm64)
+        if smc is SMC { throw FanFailure.unsupported }
+        #endif
+        guard let spec = smc.info("FNum"), spec.type == "ui8", spec.size == 1,
+              let count = smc.number("FNum").flatMap(Int.init(exactly:)), (1...2).contains(count)
+        else { throw FanFailure.unsupported }
+
+        var result = [Channel]()
+        for i in 0..<count {
+            let prefix = "F\(i)"
+            // Прошивки различаются регистром буквы M. Не угадываем, если
+            // обнаружены оба ключа или схема неодинакова для разных каналов.
+            let modes = ["md", "Md"].filter { smc.info(prefix + $0) != nil }
+            guard modes.count == 1, let suffix = modes.first,
+                  result.first?.modeKey.hasSuffix(suffix) != false,
+                  let mode = smc.info(prefix + suffix), mode.type == "ui8", mode.size == 1,
+                  mode.attributes & 0x40 != 0, let current = smc.number(prefix + suffix),
+                  let target = smc.info(prefix + "Tg"), target.type == "flt", target.size == 4,
+                  target.attributes & 0x40 != 0,
+                  let goal = smc.number(prefix + "Tg"), (0...20000).contains(goal),
+                  ["Ac", "Mn", "Mx"].allSatisfy({ field in
+                      guard let info = smc.info(prefix + field) else { return false }
+                      return info.type == "flt" && info.size == 4
+                  }),
+                  let rpm = smc.number(prefix + "Ac"), (0...20000).contains(rpm),
+                  let low = smc.number(prefix + "Mn"), let high = smc.number(prefix + "Mx"),
+                  low >= 500, high > low, high <= 10000 else { throw FanFailure.unsupported }
+            // Не пытаемся вывести контроллер из системного режима 3.
+            guard current == 0 || current == 1 else { throw FanFailure.system }
+            result.append(Channel(modeKey: prefix + suffix, low: low, high: high))
+        }
+        return result
+    }
+
+    func apply(fraction: Double?, expectedCount: Int? = nil) throws {
         guard let fraction else { return try restore() }
         do {
             guard (0.0...1.0).contains(fraction) else { throw FanFailure.fraction }
-            guard !isControlling || owned.count == 2 else { throw FanFailure.restore }
             let smc = try device ?? connect()
             device = smc
-            guard smc.info("FNum")?.type == "ui8", smc.number("FNum") == 2 else {
+            let detected = try Self.inspect(smc)
+            if let expectedCount, expectedCount != detected.count {
                 throw FanFailure.unsupported
             }
+            guard !isControlling || (channels == detected && owned.count == detected.count)
+            else { throw FanFailure.restore }
+            channels = detected
 
-            // Проверяем оба канала до первой записи, в том числе занятость второго.
-            let goals = try (0...1).map { i -> Double in
-                let prefix = "F\(i)"
-                guard let mode = smc.info(prefix + "md"), mode.type == "ui8", mode.size == 1,
-                      let target = smc.info(prefix + "Tg"), target.type == "flt", target.size == 4,
-                      mode.attributes & 0x40 != 0, target.attributes & 0x40 != 0,
-                      smc.info(prefix + "Mn")?.type == "flt", smc.info(prefix + "Mx")?.type == "flt",
-                      let low = smc.number(prefix + "Mn"), let high = smc.number(prefix + "Mx"),
-                      low >= 500, high > low, high <= 10000 else { throw FanFailure.unsupported }
+            // Проверяем занятость всех каналов до первой записи.
+            let goals = try channels.enumerated().map { i, channel -> Double in
                 try verify(i, smc)
+                let low = channel.low, high = channel.high
                 return min(high, max(low, (low + fraction * (high - low)).rounded()))
             }
-            // Переключаем оба канала, только затем меняем целевые обороты.
+            // Переключаем все каналы, только затем меняем целевые обороты.
             // Прошивка обновляет ключи асинхронно. Каждую команду отправляем
             // один раз, ждём только подтверждение, без повторного захвата.
             var fresh = Set<Int>()
             for i in goals.indices where owned[i] == nil {
                 try verify(i, smc)
-                let key = "F\(i)md"
+                let key = channels[i].modeKey
                 guard smc.call(6, key: key, size: 1, index: 0, bytes: [1]) != nil else {
                     let detail = (smc as? SMC)?.writeDiagnostic ?? ""
                     if smc.number(key) == 1 { owned[i] = [] }
@@ -84,16 +134,17 @@ final class FanController {
                 owned[i] = []
             }
             for i in fresh.sorted() {
-                let key = "F\(i)md"
+                let key = channels[i].modeKey
                 guard awaitValue(key, on: smc, goal: 1, tolerance: 0) != nil else {
-                    let observed = smc.number(key).map { String(Int($0)) } ?? "нет ответа"
+                    let observed = smc.number(key).map { String($0) } ?? "нет ответа"
                     throw Failure("Не подтверждён ручной режим вентилятора \(i+1) (\(key) = \(observed)).")
                 }
             }
             for (i, goal) in goals.enumerated() {
-                let md = "F\(i)md", tg = "F\(i)Tg"
+                let md = channels[i].modeKey, tg = "F\(i)Tg"
                 if fresh.contains(i) {
-                    guard smc.number(md) == 1, let old = smc.number(tg) else { throw FanFailure.system }
+                    guard smc.number("FNum") == Double(channels.count), smc.number(md) == 1,
+                          let old = smc.number(tg), (0...20000).contains(old) else { throw FanFailure.system }
                     owned[i] = [old]
                 } else {
                     try verify(i, smc)
@@ -112,9 +163,9 @@ final class FanController {
             for (i, goal) in goals.enumerated() where (owned[i]?.count ?? 0) > 1 {
                 let key = "F\(i)Tg"
                 guard let actual = awaitValue(key, on: smc, goal: goal, tolerance: 1),
-                      smc.number("F\(i)md") == 1 else {
-                    let observed = smc.number(key).map { String(Int($0)) } ?? "нет ответа"
-                    let mode = smc.number("F\(i)md").map { String(Int($0)) } ?? "?"
+                      smc.number(channels[i].modeKey) == 1 else {
+                    let observed = smc.number(key).map { String($0) } ?? "нет ответа"
+                    let mode = smc.number(channels[i].modeKey).map { String($0) } ?? "?"
                     throw Failure("Вентилятор \(i+1) не подтвердил \(Int(goal)) об/мин (\(key) = \(observed), режим \(mode)).")
                 }
                 owned[i] = [actual]
@@ -134,7 +185,8 @@ final class FanController {
     }
 
     private func verify(_ i: Int, _ smc: FanRegisters) throws {
-        guard let mode = smc.number("F\(i)md"), let target = smc.number("F\(i)Tg") else {
+        guard smc.number("FNum") == Double(channels.count), let mode = smc.number(channels[i].modeKey),
+              let target = smc.number("F\(i)Tg"), (0...20000).contains(target) else {
             throw FanFailure.unsupported
         }
         if let expected = owned[i] {
@@ -154,8 +206,9 @@ final class FanController {
         for attempt in 0..<3 where isControlling {
             if attempt > 0 && smc is SMC { usleep(100_000) }
             for (i, expected) in owned {
-                let key = "F\(i)md"
-                if let mode = smc.number(key), mode != 1 {
+                let key = channels[i].modeKey
+                guard let mode = smc.number(key) else { continue }
+                if mode != 1 {
                     if mode == 0 || mode == 3 { owned[i] = nil }
                     continue
                 }
@@ -172,6 +225,7 @@ final class FanController {
         }
         guard !isControlling else { throw FanFailure.restore }
         device = nil
+        channels.removeAll()
         if changed { throw FanFailure.lost }
     }
 }

@@ -18,6 +18,9 @@ extension ESETProcessReading {
 }
 
 final class ESETMonitor: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+    // На компьютерах без ESET не опрашиваем список процессов в фоне
+    // и не запрашиваем разрешение на его уведомления.
+    let available = FileManager.default.isExecutableFile(atPath: ESETScanTool.executable.path)
     enum Permission: String { case waiting, allowed, quiet, denied, failed }
     @Published private(set) var permission: Permission = .waiting {
         didSet {
@@ -61,6 +64,7 @@ final class ESETMonitor: NSObject, ObservableObject, UNUserNotificationCenterDel
     #endif
 
     func start() {
+        guard available else { return }
         #if !WINDOW_CHECK
         if let value = UserDefaults.standard.string(forKey: "eset.priority"),
            let saved = ScanPriority(rawValue: value) { priority = saved }
@@ -72,6 +76,7 @@ final class ESETMonitor: NSObject, ObservableObject, UNUserNotificationCenterDel
     }
 
     func setPanel(_ open: Bool) {
+        guard !open || available else { return }
         showsPanel = open
         if open {
             unread = false
@@ -89,6 +94,7 @@ final class ESETMonitor: NSObject, ObservableObject, UNUserNotificationCenterDel
     // Используем тот же двухсекундный такт, что и у датчиков температуры.
     // Данные обо всех процессах ESET нужны и при скрытом окне.
     func tick() {
+        guard available else { return }
         if showsPanel || starting { reload() }
         guard !sampling else { return }
         sampling = true
@@ -120,6 +126,7 @@ final class ESETMonitor: NSObject, ObservableObject, UNUserNotificationCenterDel
     }
 
     func checkPermission(request: Bool = false) {
+        guard available else { return }
         #if !WINDOW_CHECK
         let center = UNUserNotificationCenter.current()
         center.getNotificationSettings { [weak self] settings in
