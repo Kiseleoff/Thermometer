@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Локальная сборка утилиты для MacBook Pro M5 Max."""
+"""Универсальная сборка «Термометра» для Mac с чипом Apple или Intel, macOS 14+."""
 import argparse
 import hashlib
+import platform
 import re
 from pathlib import Path
 import shutil
@@ -16,19 +17,63 @@ parser.add_argument("--window-test", action="store_true", help="Проверит
 parser.add_argument("--eset-fixture", action="store_true", help="Проверить паузу и возобновление ESET на временной папке")
 args = parser.parse_args()
 target = args.destination.resolve()
+testing = args.test or args.window_test or args.eset_fixture
+architectures = ("arm64", "x86_64")
+native = platform.machine()
+# Запускаем тесты нативно, даже если установлен Python для Intel под Rosetta.
+if native == "x86_64" and subprocess.check_output(
+        ["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"], text=True).strip() == "1":
+    native = "arm64"
+if native not in architectures:
+    raise SystemExit("Для сборки нужен Mac с чипом Apple или Intel.")
 
 def run(*items):
     subprocess.run(list(map(str, items)), check=True, cwd=root)
 
 def swift(files, out, optimize=True):
-    run("xcrun", "swiftc", "-swift-version", "5", "-target", "arm64-apple-macosx14.0",
-        "-O" if optimize else "-Onone", "-whole-module-optimization", *files, "-o", out)
+    def compile_slice(arch, binary):
+        run("xcrun", "swiftc", "-swift-version", "5", "-target", f"{arch}-apple-macosx14.0",
+            "-O" if optimize else "-Onone", "-whole-module-optimization", *files, "-o", binary)
+
+    if testing:
+        compile_slice(native, out)
+        return
+    slices = []
+    for arch in architectures:
+        binary = work / arch / out.name
+        binary.parent.mkdir(exist_ok=True)
+        compile_slice(arch, binary)
+        slices.append(binary)
+    run("xcrun", "lipo", "-create", *slices, "-output", out)
+    actual = subprocess.check_output(["xcrun", "lipo", "-archs", out], text=True)
+    if set(actual.split()) != set(architectures):
+        raise SystemExit(f"Неполная сборка {out.name}. Найденные архитектуры - {actual.strip()}.")
 
 def sign(item, *options):
     run("codesign", "--sign", "-", "--force", "--options", "runtime", *options, item)
 
+def code_hash(item, arch):
+    info = subprocess.check_output(["codesign", "-dvvv", "-a", arch, item],
+                                   stderr=subprocess.STDOUT, text=True)
+    result = re.search(r"^CDHash=([a-f0-9]{40})$", info, flags=re.MULTILINE)
+    if not result:
+        raise SystemExit(f"Не удалось прочитать подпись {item.name} для {arch}.")
+    return result.group(1)
+
+def write_hashes(destination, digest, arm_hash, intel_hash):
+    # У всего файла одна контрольная сумма, но у каждой архитектуры своя подпись.
+    destination.write_text(f"""let helperFingerprint = "{digest}"
+let helperArmHash = "{arm_hash}"
+let helperIntelHash = "{intel_hash}"
+#if arch(arm64)
+let helperCodeHash = helperArmHash
+#elseif arch(x86_64)
+let helperCodeHash = helperIntelHash
+#endif
+""")
+
 src = lambda *files: [root / "Sources" / (f+".swift") for f in files]
-common = src("Sensors", "Policy", "IPC")
+common = src("Sensors", "Policy", "IPC", "Power", "Fans")
 eset = src("ESETLoad", "ESETScan")
 interface = eset + src("ESETMonitor", "ESETPanel", "Client", "Installer", "Preferences", "Model", "FanSlider", "Dashboard",
                 "HistoryStore", "History", "HistoryPanel", "ProcessKey", "CPUBrake", "ApplicationControl", "ProcessorSampler", "ProcessorPanel")
@@ -38,17 +83,17 @@ with tempfile.TemporaryDirectory(prefix="thermo-") as directory:
     brake = work / "ThermoBrake"
     swift(src("ProcessKey", "BrakeWorker"), brake)
     sign(brake, "--identifier", "ru.local.thermo.brake")
+    if testing:
+        write_hashes(fingerprint, "a"*64, "b"*40, "c"*40)
     if args.window_test:
-        fingerprint.write_text('let helperFingerprint = "' + 'a'*64 + '"\nlet helperCodeHash = "' + 'b'*40 + '"\n')
         check = work / "Check.swift"
         check.write_text((root/"Sources/App.swift").read_text() + "\n" + (root/"Tests/Window.swift").read_text())
-        run("xcrun", "swiftc", "-swift-version", "5", "-target", "arm64-apple-macosx14.0",
+        run("xcrun", "swiftc", "-swift-version", "5", "-target", f"{native}-apple-macosx14.0",
             "-D", "WINDOW_CHECK", *common, *interface, fingerprint, root / "Tests/PreferencesTests.swift", check,
             "-o", work / "Check")
         run(work / "Check")
     elif args.test or args.eset_fixture:
-        fingerprint.write_text('let helperFingerprint = "' + 'a'*64 + '"\nlet helperCodeHash = "' + 'b'*40 + '"\n')
-        swift(common + eset + src("Client", "Installer", "Preferences", "HistoryStore", "Power", "Fans", "Controller", "Service", "ProcessKey", "CPUBrake", "ApplicationControl", "ProcessorSampler") + [fingerprint] + sorted((root / "Tests").glob("*.swift")),
+        swift(common + eset + src("Client", "Installer", "Preferences", "HistoryStore", "Controller", "Service", "ProcessKey", "CPUBrake", "ApplicationControl", "ProcessorSampler") + [fingerprint] + sorted((root / "Tests").glob("*.swift")),
               work / "tests", False)
         sign(work / "tests", "--identifier", "ru.local.thermo")
         run(work / "tests", *(["--eset-fixture"] if args.eset_fixture else []))
@@ -62,12 +107,10 @@ with tempfile.TemporaryDirectory(prefix="thermo-") as directory:
         shutil.copyfile(brake, contents / "Helpers/ThermoBrake")
         (contents / "Helpers/ThermoBrake").chmod(0o755)
         helper = contents / "Helpers/ThermoControl"
-        swift(common + src("Fans", "Power", "Controller", "Service", "Helper"), helper)
+        swift(common + src("Controller", "Service", "Helper"), helper)
         sign(helper, "--identifier", "ru.local.thermo.control")
-        info = subprocess.check_output(["codesign", "-dvvv", helper], stderr=subprocess.STDOUT, text=True)
-        helper_hash = re.search(r"^CDHash=([a-f0-9]{40})$", info, flags=re.MULTILINE).group(1)
-        fingerprint.write_text('let helperFingerprint = "' + hashlib.sha256(helper.read_bytes()).hexdigest() +
-                               '"\nlet helperCodeHash = "' + helper_hash + '"\n')
+        write_hashes(fingerprint, hashlib.sha256(helper.read_bytes()).hexdigest(),
+                     code_hash(helper, "arm64"), code_hash(helper, "x86_64"))
         swift(common + interface + src("App") + [fingerprint], contents / "MacOS/Thermo")
         shutil.copyfile(root / "Resources/Info.plist", contents / "Info.plist")
         icons = work / "Thermo.iconset"
